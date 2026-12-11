@@ -43,7 +43,7 @@ test("附件格式及数量限制",()=>{
   assert.ok(!validImages(["data:image/png;base64,"+"A".repeat(3_000_000)]));
 });
 for(const host of ["chatgpt.com","gemini.google.com"]){
-  for(const mode of ["normal","ungrouped","missing","ambiguous","old","route_changed","bad_sender","old_source","missing_receiver"]){
+  for(const mode of ["normal","ungrouped","missing","ambiguous","old","route_changed","bad_sender","old_source","missing_receiver","source_changed","late_ambiguous"]){
     test("路由 "+host+" "+mode,async()=>{
       const targetHost=host==="chatgpt.com"?"gemini.google.com":"chatgpt.com";
       const group=mode==="ungrouped"?-1:7;
@@ -51,10 +51,10 @@ for(const host of ["chatgpt.com","gemini.google.com"]){
       const target={id:2,groupId:group,windowId:4,url:"https://"+targetHost+"/",active:false};
       let listener, sends=0, injected=0, ping=0, queried=0;
       const chrome={action:{onClicked:{addListener(){}}},runtime:{id:"test",onMessage:{addListener:f=>listener=f}},
-        tabs:{get:async id=>({...id===1?source:target}),query:async opts=>{
+        tabs:{get:async id=>({...id===1?(mode==="source_changed"?{...source,groupId:8}:source):target}),query:async opts=>{
           queried++; assert.equal(opts.groupId,group);assert.equal(opts.windowId,4);
           assert.equal(opts.url,"https://"+targetHost+"/*");
-          return mode==="missing"?[]:mode==="ambiguous"?[target,{id:3}]:[target];
+          return mode==="missing"?[]:mode==="ambiguous"||(mode==="late_ambiguous"&&queried>1)?[target,{id:3}]:[target];
         },update:async()=>{source.active=false;target.active=true;},
         sendMessage:async(id,m)=>{
           if(m.type==="group-relay:ping"){
@@ -63,7 +63,7 @@ for(const host of ["chatgpt.com","gemini.google.com"]){
             if(mode==="route_changed")target.groupId=8;
             return {ok:true,version:mode==="old"?"1.3.1":manifest.version};
           }
-          sends++;assert.equal(m.version,manifest.version);assert.equal(m.text,"完整测试文本");return{ok:true};
+          sends++;assert.equal(m.version,manifest.version);assert.equal(m.text,"完整测试文本");assert.equal(m.targetUrl,target.url);return{ok:true};
         }},scripting:{executeScript:async()=>{injected++;}}};
       const ctx=context({chrome,crypto:{randomUUID},importScripts(){}});
       vm.runInContext(read("background.js"),ctx);
@@ -78,10 +78,11 @@ for(const host of ["chatgpt.com","gemini.google.com"]){
   }
 }
 for(const host of ["chatgpt.com","gemini.google.com"]){
-  for(const mode of ["native","rendered","fallback","truncated","draft","disabled","old",...(host.startsWith("gemini")?["paste"]:[])]){
+  for(const mode of ["native","rendered","fallback","truncated","draft","disabled","old","delayed_text","delayed_button","page_changed","hidden",...(host.startsWith("gemini")?["paste"]:[])]){
     test("接收 "+host+" "+mode,async()=>{
       const raw="普通段落示例。**\n\n第二段正文示例\n\n| A | B |\n|---|---|\n\n  const a = 1; <x> &amp;";
-      let listener,clicks=0,insertions=0,pastes=0,inputEvents=0,fallbackWrites=0,elapsed=0;
+      let listener,clicks=0,insertions=0,pastes=0,inputEvents=0,fallbackWrites=0,elapsed=0,clickedAt=-1;
+      const loc={hostname:host,href:"https://"+host+"/synthetic"};
       const nodeText=value=>({nodeType:3,nodeValue:value});
       const node=(tag,text="")=>({nodeType:1,tagName:tag.toUpperCase(),nodeName:tag.toUpperCase(),childNodes:text?[nodeText(text)]:[],
         classList:{contains:()=>false},hasAttribute:()=>false,set textContent(s){this.childNodes=s?[nodeText(s)]:[]},append(n){this.childNodes.push(n)}});
@@ -90,26 +91,32 @@ for(const host of ["chatgpt.com","gemini.google.com"]){
         dispatchEvent(ev){if(ev.type==="paste"){pastes++;if(mode==="paste")fill(raw)}else if(ev.type==="input")inputEvents++}};
       function fill(s){e.childNodes=s.split("\n").map(t=>node("p",t));e.innerText=s.replace(/\n/g,"\n\n");}
       if(mode==="draft")fill("已有草稿");
-      const button={disabled:mode==="disabled",getAttribute:()=>null,getClientRects:()=>[{}],click(){clicks++;e.childNodes=[];e.innerText=""}};
+      const button={get disabled(){return mode==="disabled" || (mode==="delayed_button" && elapsed<125);},getAttribute:()=>null,getClientRects:()=>[{}],click(){clicks++;clickedAt=elapsed;e.childNodes=[];e.innerText=""}};
       const document={querySelector:q=>q==="#prompt-textarea"?e:null,querySelectorAll(q){
         if(q.includes("contenteditable"))return[e];
         if(q.includes("send-button")||q.includes('button[aria-label="发送"]'))return[button];return[];
       },createRange:()=>({selectNodeContents(){}}),createElement:tag=>Object.assign(node(tag),{setAttribute(){},style:{},remove(){}}),body:{append(){}},
         execCommand(cmd,_unused,text){assert.equal(cmd,"insertText");assert.equal(text,raw);insertions++;
-          if(["native","disabled"].includes(mode))fill(raw.replace(/\n\n/g,"\n").replace(/  const/," const"));
+          if(["native","disabled","delayed_button","page_changed","hidden"].includes(mode))fill(raw.replace(/\n\n/g,"\n").replace(/  const/," const"));
           if(mode==="rendered"){e.childNodes=[node("div",raw.replace(/\n/g,""))];e.innerText=raw.replace(/\n/g,"\n\n");}
-          if(mode==="truncated")fill(raw.slice(0,35));return !["fallback","paste"].includes(mode);
+          if(mode==="truncated")fill(raw.slice(0,35));
+          if(mode==="page_changed")loc.href+="?changed";
+          if(mode==="hidden")document.hidden=true;
+          return !["fallback","paste"].includes(mode);
         }};
       class InputEvent{constructor(type,opts){this.type=type;Object.assign(this,opts)}}
       class DataTransfer{setData(){}}
       const chrome={runtime:{id:"test",onMessage:{addListener:f=>listener=f}}};
       const window={getSelection:()=>({removeAllRanges(){},addRange(){}})};
-      const ctx=context({document,window,location:{hostname:host},chrome,InputEvent,ClipboardEvent:InputEvent,DataTransfer,
-        setTimeout:(fn,ms)=>{elapsed+=ms;queueMicrotask(fn)},Date:{now:()=>elapsed}});
+      const ctx=context({document,window,location:loc,chrome,InputEvent,ClipboardEvent:InputEvent,DataTransfer,
+        setTimeout:(fn,ms)=>{elapsed+=ms;if(mode==="delayed_text"&&elapsed>=75&&!e.innerText&&!clicks)fill(raw);queueMicrotask(fn)},Date:{now:()=>elapsed}});
       vm.runInNewContext(read("gpt_receiver.js"),ctx);
       const r=await new Promise(resolve=>listener({type:"group-relay:receive",version:mode==="old"?"1.3.1":manifest.version,text:raw},{id:"test"},resolve));
-      const pass=["native","rendered","fallback","paste"].includes(mode);
+      const pass=["native","rendered","fallback","paste","delayed_text","delayed_button"].includes(mode);
       assert.equal(r.ok,pass,JSON.stringify(r));assert.equal(clicks,pass?1:0);
+      if(mode==="native"||mode==="rendered")assert.ok(clickedAt<30,"normal path must not have fixed 100ms+ waits");
+      if(mode==="delayed_text"){assert.ok(clickedAt>=75);assert.equal(fallbackWrites,0);}
+      if(mode==="delayed_button")assert.ok(clickedAt>=125);
       if(mode==="fallback"){assert.equal(fallbackWrites,1);assert.equal(inputEvents,1);}
       if(mode==="paste"){assert.equal(pastes,1);assert.equal(fallbackWrites,0);}
       if(mode==="truncated")assert.equal(fallbackWrites,0);
@@ -118,12 +125,13 @@ for(const host of ["chatgpt.com","gemini.google.com"]){
   }
 }
 for(const host of ["chatgpt.com","gemini.google.com"]){
-  for(const kind of ["answer","user","untrusted"]){
+  for(const kind of ["answer","user","code","generic","untrusted","sensitive"]){
     for(const mode of ["writeText","write","legacy"]){
       test("复制 "+host+" "+kind+" "+mode,async()=>{
         const handlers={},published=[],writes=[];
-        class Button {constructor(){this.dataset={};this.title="";}getAttribute(k){return k==="aria-label"?(kind==="answer"?(host==="chatgpt.com"?"复制":"复制回答"):"复制消息"):null;}
-          closest(s){return /data-talvt|model-response/.test(s)?this:null;}}
+        class Button {constructor(){this.dataset={};this.title="";}getAttribute(k){return k==="aria-label"?(kind==="answer"?(host==="chatgpt.com"?"复制":"复制回答"):kind==="code"?"Copy code":kind==="generic"?"Action":"复制消息"):null;}
+          closest(s){return /data-talvt|model-response/.test(s)?this:null;}
+          matches(s){return kind==="sensitive" && s.includes("password");}}
         class Clipboard{writeText(t){writes.push(t);return Promise.resolve()}write(items){writes.push(items);return Promise.resolve()}}
         class Transfer{setData(k,v){writes.push(v)}}
         class Doc{execCommand(){new Transfer().setData("text/plain","# Header");return true}}
@@ -136,7 +144,7 @@ for(const host of ["chatgpt.com","gemini.google.com"]){
         if(mode==="write")await new Clipboard().write([{types:["text/plain"],getType:async()=>({text:async()=>"# Header"})}]);
         if(mode==="legacy")new Doc().execCommand("copy");
         await new Promise(r=>setImmediate(r));
-        assert.deepEqual(published,kind==="answer"?["# Header"]:[]);assert.equal(writes.length,1);
+        assert.deepEqual(published,["untrusted","sensitive"].includes(kind)?[]:["# Header"]);assert.equal(writes.length,1);
       });
     }
   }
@@ -172,3 +180,38 @@ test("截图过程中切换标签页时丢弃图像",async()=>{
     {id:"test",frameId:0,url:source.url,tab:source},resolve));
   assert.equal(shots,1);assert.equal(r.ok,false);assert.ok(!r.image);
 });
+
+for (const mode of ["selection","custom","prevented","synthetic","password","shortcut","background","failed"]) {
+  test("普通复制事件 "+mode,async()=>{
+    const listeners={},published=[];
+    class Button {}
+    class Transfer {
+      setData(type,value){this.value=value;}
+    }
+    class Clipboard {
+      writeText(){return mode==="failed"?Promise.reject(Error("blocked")):Promise.resolve();}
+    }
+    class Doc {execCommand(){return true;}}
+    const field={matches:s=>mode==="password"&&s.includes("password")};
+    const window={addEventListener:(k,f)=>listeners[k]=f,dispatchEvent:e=>published.push(e.detail.text),
+      getSelection:()=>({toString:()=>"selected text"})};
+    const ctx=context({window,document:{activeElement:field},location:{hostname:"chatgpt.com"},
+      HTMLButtonElement:Button,Clipboard,DataTransfer:Transfer,Document:Doc,CustomEvent:class{constructor(n,o){this.detail=o.detail}},
+      setTimeout});
+    vm.runInContext(read("copy_bridge.js"),ctx);
+    const transfer=new Transfer();
+    const path=()=>[field];
+    if (mode==="background") await new Clipboard().writeText("unrelated");
+    else if (mode==="shortcut" || mode==="failed") {
+      listeners.keydown({isTrusted:true,ctrlKey:true,key:"c",composedPath:path});
+      await new Clipboard().writeText("keyboard copy").catch(()=>{});
+    } else {
+      const e={isTrusted:mode!=="synthetic",clipboardData:transfer,defaultPrevented:mode==="prevented"||mode==="custom",composedPath:path};
+      listeners.copy(e);
+      if(mode==="custom") transfer.setData("text/plain","native custom text");
+    }
+    await new Promise(r=>setTimeout(r,20));
+    const expect={selection:["selected text"],custom:["native custom text"],shortcut:["keyboard copy"]}[mode]||[];
+    assert.deepEqual(published,expect);
+  });
+}

@@ -2,7 +2,7 @@
 (() => {
   "use strict";
   if (globalThis.__relayCommon) return;
-  const VERSION = "0.1.1";
+  const VERSION = "0.2.1";
   const SITES = Object.freeze({
     "gemini.google.com": Object.freeze({name: "Gemini", target: "chatgpt.com", targetName: "GPT"}),
     "chatgpt.com": Object.freeze({name: "GPT", target: "gemini.google.com", targetName: "Gemini"})
@@ -29,13 +29,26 @@
     const fn = level === "warn" ? "warn" : level === "error" ? "error" : "info";
     console[fn]("[AI Tab Relay]", safe);
   }
-  // 只识别整条回答的原生复制按钮，排除代码块、用户消息。
+  // 所有原生复制控件（回答、代码块、消息、链接等）共享识别逻辑。
+  function copyButton(event) {
+    const path = event.composedPath();
+    const b = path.find(node => node instanceof HTMLButtonElement ||
+      node?.getAttribute?.("role") === "button" || node?.getAttribute?.("role") === "menuitem" ||
+      node?.tagName?.toLowerCase() === "copy-button");
+    if (!b) return null;
+    const name = [b.getAttribute("aria-label"), b.getAttribute("title"), b.dataset?.testid,
+      b.getAttribute("mattooltip"), b.getAttribute("data-tooltip"), b.textContent?.trim()].filter(Boolean);
+    return name.some(value=>/^(?:copy(?:$|[\s_-])|复制|拷贝)/i.test(value)) ||
+      b.closest?.("copy-button") ? b : null;
+  }
+  // 只有整条回答复制可以附带其图形；代码块等复制必须保留原样。
   function responseCopyButton(event) {
-    const b = event.composedPath().find(node => node instanceof HTMLButtonElement);
-    if (!b || b.closest("pre, code, code-block, user-query")) return null;
+    const b = copyButton(event);
+    if (!b || b.closest?.("pre, code, code-block, .code-block, user-query, [data-message-author-role=user], [data-testid*=code-block]") ||
+        /code|link|message|代码|链接|消息/i.test([b.dataset?.testid,b.getAttribute("aria-label"),b.title].join(" "))) return null;
     const name = (b.getAttribute("aria-label") || b.title || "").trim();
     if (location.hostname === "chatgpt.com") {
-      if (b.dataset.testid === "copy-turn-action-button") return b;
+      if (b.dataset?.testid === "copy-turn-action-button") return b;
       return /^(复制|Copy|复制回答|Copy response)$/i.test(name) &&
         b.closest('[data-talvt-turn-state], [data-message-author-role="assistant"], [data-testid^="conversation-turn-"]') ? b : null;
     }
@@ -43,8 +56,22 @@
       (b.closest("model-response, message-actions, response-container, copy-button") ||
         /^(复制回答|复制回复|Copy response|Copy answer)$/i.test(name)) ? b : null;
   }
+  function sensitiveTarget(event) {
+    return event.composedPath().some(node => node?.matches?.(
+      'input[type="password"], input[autocomplete="one-time-code"], input[autocomplete="current-password"], input[autocomplete="new-password"]'));
+  }
+  function copyShortcut(event) {
+    return (event.ctrlKey || event.metaKey) && !event.altKey && !event.shiftKey && event.key?.toLowerCase() === "c";
+  }
+  function selectedText() {
+    const el = document.activeElement;
+    if (el?.matches?.('input[type="password"], input[autocomplete="one-time-code"], input[autocomplete="current-password"], input[autocomplete="new-password"]')) return "";
+    if (el?.matches?.("input, textarea") && typeof el.selectionStart === "number" && typeof el.selectionEnd === "number")
+      return el.value.slice(el.selectionStart,el.selectionEnd);
+    return window.getSelection()?.toString() || "";
+  }
   Object.defineProperty(globalThis,"__relayCommon",{
-    value:Object.freeze({VERSION,SITES,LIMITS,validImages,siteForUrl,log,responseCopyButton}),
+    value:Object.freeze({VERSION,SITES,LIMITS,validImages,siteForUrl,log,copyButton,responseCopyButton,sensitiveTarget,copyShortcut,selectedText}),
     configurable:false,writable:false
   });
 })();

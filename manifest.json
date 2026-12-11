@@ -1,8 +1,8 @@
 {
   "manifest_version": 3,
   "name": "AI Tab Relay",
-  "version": "0.1.1",
-  "description": "在 Edge 同一标签组内双向转发 ChatGPT 与 Gemini 的划词文本、原生复制回答及可识别图形截图，并安全自动提交。",
+  "version": "0.2.1",
+  "description": "在同一标签组内双向转发 ChatGPT 与 Gemini 的划词、复制文本（含代码块）及可识别图形截图。",
   "permissions": [
     "tabs",
     "scripting",
@@ -45,5 +45,5 @@
     "default_title": "AI Tab Relay：授权当前标签截图"
   },
   "short_name": "AI Tab Relay",
-  "version_name": "V0.1.1"
+  "version_name": "V0.2.1"
 }

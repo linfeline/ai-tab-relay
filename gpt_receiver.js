@@ -9,6 +9,47 @@
   const gemini = location.hostname === "gemini.google.com";
   const siteName = gemini ? "Gemini" : "ChatGPT";
   const sleep = ms => new Promise(resolve => setTimeout(resolve, ms));
+  // 快路径立即返回；慢路径监听 DOM 变化，并保留低频轮询兼容属性外的状态变化。
+  // 监听器只在有待处理请求时存在，完成或超时立即销毁。
+  async function waitFor(check, timeout, interval = 50) {
+    const initial = check();
+    if (initial) return initial;
+    const deadline = Date.now() + timeout;
+    if (typeof MutationObserver !== "function" || !document.documentElement) {
+      while (Date.now() < deadline) {
+        await sleep(Math.min(interval, Math.max(0, deadline-Date.now())));
+        const value = check();
+        if (value) return value;
+      }
+      return null;
+    }
+    return new Promise((resolve, reject) => {
+      let done = false, timer, observer;
+      const finish = (value, error) => {
+        if (done) return;
+        done = true;
+        clearTimeout(timer);
+        observer?.disconnect();
+        if (error) reject(error); else resolve(value);
+      };
+      const probe = () => {
+        if (done) return;
+        try {
+          const value = check();
+          if (value || Date.now() >= deadline) finish(value || null);
+        } catch (error) { finish(null,error); }
+      };
+      const tick = () => {
+        probe();
+        if (!done) timer = setTimeout(tick, Math.min(interval, Math.max(0, deadline-Date.now())));
+      };
+      // 只观察影响编辑器/发送按钮状态的变化，避免无关属性导致重复查询。
+      observer = new MutationObserver(probe);
+      observer.observe(document.documentElement, {subtree:true,childList:true,characterData:true,
+        attributes:true,attributeFilter:["disabled","aria-disabled","aria-label","aria-busy","contenteditable","class","style","hidden"]});
+      tick();
+    });
+  }
   const visible = el => el && el.getClientRects().length > 0;
   const editor = () => (gemini
     ? [...document.querySelectorAll('.ql-editor[contenteditable="true"][role="textbox"]')]
@@ -55,6 +96,8 @@
     // 对嵌套结构，补用可见文本进行完整比较。
     return !el.matches("textarea,input") && normalize(el.innerText) === want;
   }
+  const hasText = el => !!el && (!!normalize(readText(el)) ||
+    (!el.matches("textarea,input") && !!normalize(el.innerText)));
   function selectEditorContents(el) {
     el.focus();
     const range = document.createRange();
@@ -68,21 +111,27 @@
       bubbles:true, inputType:"insertText", data:text
     }));
   }
-  async function injectTextToEditor(el, text) {
+  async function injectTextToEditor(el, text, guard) {
+    guard();
     el.focus();
     if (el.matches("textarea,input")) {
       const proto = el.matches("textarea") ? HTMLTextAreaElement.prototype : HTMLInputElement.prototype;
       Object.getOwnPropertyDescriptor(proto,"value").set.call(el,text);
       signalInput(el,text);
+      await sleep(0);
       return;
     }
     selectEditorContents(el);
     // 双平台优先使用原生编辑事务。
     try { document.execCommand("insertText",false,text); } catch {}
-    await sleep(120);
-    el = editor() || el;
-    // 仅在第一次完全没有写入时回退，避免重复插入。
-    if (!normalize(readText(el)) && !normalize(el.innerText)) {
+    // 让框架处理输入事务；正常同步写入只需让出一次任务，不固定等待。
+    await sleep(0);
+    guard();
+    const written = () => { guard(); return hasText(editor()); };
+    // 只有完全未写入时才等待短暂恢复并尝试回退；部分写入不能重试。
+    if (!await waitFor(written, 120, 25)) {
+      el = editor();
+      if (!el) throw new Error("输入框已变化，未自动发送");
       if (gemini) {
         selectEditorContents(el);
         const data = new DataTransfer();
@@ -90,10 +139,13 @@
         el.dispatchEvent(new ClipboardEvent("paste",{
           clipboardData:data,bubbles:true,cancelable:true
         }));
-        await sleep(120);
-        el = editor() || el;
+        await sleep(0);
+        if (await waitFor(written,120,25)) return;
       }
-      if (!normalize(readText(el)) && !normalize(el.innerText)) {
+      guard();
+      el = editor();
+      if (!el) throw new Error("输入框已变化，未自动发送");
+      if (!hasText(el)) {
         const lines = text.split(/\r\n?|\n/).map(line => {
           const p = document.createElement("p");
           if (line) p.textContent = line;
@@ -102,6 +154,7 @@
         });
         el.replaceChildren(...lines);
         signalInput(el,text);
+        await sleep(0);
       }
     }
   }
@@ -164,61 +217,67 @@
     input.files = dt.files;
     input.dispatchEvent(new Event("change",{bubbles:true}));
     const names = files.map(file=>file.name);
-    const deadline = Date.now()+18000;
-    do {
-      await sleep(250);
-      if (attachmentReady(names) && ![...document.querySelectorAll('[role="progressbar"], [aria-busy="true"]')]
-          .some(el=>visible(el)&&el.closest('.attachment-preview-wrapper, .composer-attachment-surface')))
-        return names;
-    } while (Date.now() < deadline);
+    if (await waitFor(() => attachmentReady(names) && ![...document.querySelectorAll('[role="progressbar"], [aria-busy="true"]')]
+          .some(el=>visible(el)&&el.closest('.attachment-preview-wrapper, .composer-attachment-surface')),18000,250))
+      return names;
     throw new Error("图片附件未确认，文本已保留，请检查附件后手动发送");
   }
-  async function submit(text, images = [], requestId) {
+  async function submit(text, images = [], requestId, expectedUrl) {
     if (busy) throw new Error("正在处理上一条文本");
     busy = true;
     const started = Date.now();
+    const targetUrl = expectedUrl ?? location.href;
+    const checkUrl = () => {
+      if (location.href !== targetUrl) throw new Error("目标页面已变化，未自动发送");
+    };
+    const guard = () => {
+      checkUrl();
+      if (document.hidden)
+        throw new Error("目标页面已变化或不再可见，未自动发送");
+    };
     let stage = "editor_check";
     audit("info","receive_start",{id:requestId,site:siteName,chars:text.length,images:images.length});
     try {
-      let el;
-      for (let i=0; i<40 && !(el=editor()); i++) await sleep(100);
+      // 标签激活消息可能早于页面可见状态更新；仅允许首次就绪等待。
+      const el = await waitFor(() => { checkUrl(); return !document.hidden && editor(); },4000);
+      guard();
       if (!el) throw new Error("未找到 " + siteName + " 输入框");
-      if (normalize(readText(el)) || (!el.matches("textarea,input") && normalize(el.innerText)) || attachmentArea().length)
+      if (hasText(el) || attachmentArea().length)
         throw new Error("目标已有草稿或附件，未覆盖或发送");
       if (generating()) throw new Error(siteName + " 正在生成，请稍后再试");
       stage = "inject";
-      await injectTextToEditor(el, text);
-      await sleep(gemini ? 350 : 150);
+      await injectTextToEditor(el, text, guard);
       stage = "verify_text";
-      if (!matchesText(editor(), text))
+      // 完整内容已匹配时立即通过；框架异步重排时才等待。
+      if (!await waitFor(() => { guard(); return matchesText(editor(),text); },500,25))
         throw new Error("输入内容校验失败，未自动发送");
-      audit("info","text_verified",{id:requestId,chars:text.length});
+      audit("info","text_verified",{id:requestId,chars:text.length,elapsed:Date.now()-started});
       stage = "attachments";
       const names = await attachImages(images);
       if (names.length) audit("info","attachments_verified",{id:requestId,images:names.length});
       stage = "send_check";
-      let button;
-      for (let i=0; i<40 && !(button=sendButton()); i++) await sleep(100);
-      if (!button) throw new Error("发送按钮不可用，文本已保留");
+      const button = await waitFor(() => {
+        guard();
+        return matchesText(editor(),text) && sendButton();
+      },4000,50);
+      guard();
       if (!matchesText(editor(), text)) throw new Error("输入内容校验失败，未自动发送");
+      if (!button || sendButton() !== button) throw new Error("发送按钮不可用，文本已保留");
       if (names.length && !attachmentReady(names)) throw new Error("附件状态变化，未自动发送");
       if (generating()) throw new Error(siteName + " 正在生成，未自动发送");
       const hadQuery = submitted(text);
       stage = "submit";
       button.click();
-      audit("info","submit_clicked",{id:requestId});
-      // 禁止重复提交；通过输入框、生成状态或新消息确认。
-      const deadline = Date.now() + 15000;
-      do {
-        await sleep(200);
+      audit("info","submit_clicked",{id:requestId,elapsed:Date.now()-started});
+      // 禁止重复提交；立即检查结果，再等待状态变化，不阻塞正常的后续复制。
+      const confirmed = await waitFor(() => {
         const current = editor();
-        if ((current && !normalize(readText(current)) &&
-             (current.matches("textarea,input") || !normalize(current.innerText))) || generating() ||
-            (!hadQuery && submitted(text))) {
-          audit("info","submit_confirmed",{id:requestId,elapsed:Date.now()-started});
-          return {ok:true};
-        }
-      } while (Date.now() < deadline);
+        return (current && !hasText(current)) || generating() || (!hadQuery && submitted(text));
+      },15000,100);
+      if (confirmed) {
+        audit("info","submit_confirmed",{id:requestId,elapsed:Date.now()-started});
+        return {ok:true};
+      }
       audit("warn","submit_unconfirmed",{id:requestId,elapsed:Date.now()-started});
       return {ok:true, unconfirmed:true};
     } catch(error) {
@@ -235,7 +294,7 @@
     if (!validImages(images)) {
       respond({ok:false,error:"无效截图附件"}); return;
     }
-    submit(message.text, images, message.id).then(respond, error => {
+    submit(message.text, images, message.id, message.targetUrl).then(respond, error => {
       showError(error.message);
       respond({ok:false,error:error.message});
     });

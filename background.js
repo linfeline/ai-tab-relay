@@ -98,23 +98,23 @@ async function relay(message, sender) {
   const images = message.images ?? [];
   if (!validImages(images))
     throw new Error("无效或过大的截图附件");
-  const current = await chrome.tabs.get(source.id);
+  const started = Date.now();
+  if (source.groupId < 0) throw new Error("请先将 " + site.name + " 加入标签组");
+  const route = {windowId:source.windowId,groupId:source.groupId,url:"https://"+site.target+"/*"};
+  // 查询以已知同组边界并行启动；仅在来源实时状态吻合后使用结果。
+  const [current,targets] = await Promise.all([chrome.tabs.get(source.id),chrome.tabs.query(route)]);
   if (current.url !== source.url || current.url !== sender.url || current.windowId !== source.windowId) throw new Error("来源标签页已变化");
   if (current.groupId < 0 || current.groupId !== source.groupId) throw new Error("请先将 " + site.name + " 加入标签组");
-  const targets = await chrome.tabs.query({
-    windowId: current.windowId, groupId: current.groupId, url: "https://" + site.target + "/*"
-  });
   if (!targets.length) throw new Error("同组内没有 " + site.targetName + " 标签页");
   if (targets.length !== 1) throw new Error("同组存在多个 " + site.targetName + "，请仅保留一个目标");
   const id = targets[0].id;
   if (locks.has(id)) throw new Error("正在发送，请稍后再试");
   locks.add(id);
   const requestId = crypto.randomUUID();
-  const started = Date.now();
   let stage = "target_check";
   audit("info","relay_start",{id:requestId,site:site.name,target:site.targetName,chars:message.text.length,images:images.length});
   try {
-    const target = await chrome.tabs.get(id);
+    const target = targets[0];
     if (target.groupId !== current.groupId || target.windowId !== current.windowId ||
         !target.url?.startsWith("https://" + site.target + "/")) throw new Error("目标标签页已变化");
     if (images.length && !current.active) throw new Error("来源标签页已变化");
@@ -132,19 +132,19 @@ async function relay(message, sender) {
     if (!pong?.ok || pong.version !== VERSION) throw new Error("目标页面脚本版本不一致，请刷新目标页面");
     // 激活及初始化可能耗时；发送前再次核对来源、目标的地址和组。
     stage = "route_recheck";
-    const [liveSource, liveTarget] = await Promise.all([chrome.tabs.get(source.id),chrome.tabs.get(id)]);
+    const [liveSource, liveTarget, latestTargets] = await Promise.all([
+      chrome.tabs.get(source.id),chrome.tabs.get(id),chrome.tabs.query(route)
+    ]);
     if (liveSource.url !== current.url || liveSource.groupId !== current.groupId ||
         liveSource.windowId !== current.windowId || liveTarget.url !== target.url ||
         liveTarget.groupId !== current.groupId || liveTarget.windowId !== current.windowId || !liveTarget.active)
       throw new Error("来源或目标标签页已变化，未发送");
     stage = "deliver";
-    const latestTargets = await chrome.tabs.query({
-      windowId:current.windowId,groupId:current.groupId,url:"https://"+site.target+"/*"
-    });
     if (latestTargets.length !== 1 || latestTargets[0].id !== id)
       throw new Error("目标标签页已变化或不唯一，未发送");
+    audit("info","route_ready",{id:requestId,elapsed:Date.now()-started});
     const result = await chrome.tabs.sendMessage(id, {
-      type:"group-relay:receive", version:VERSION, id:requestId, text:message.text, images
+      type:"group-relay:receive", version:VERSION, id:requestId, targetUrl:target.url, text:message.text, images
     }, {frameId:0});
     if (!result?.ok) throw new Error(result?.error || "目标未确认提交");
     audit(result.unconfirmed ? "warn" : "info",result.unconfirmed ? "relay_unconfirmed" : "relay_done",{id:requestId,elapsed:Date.now()-started});

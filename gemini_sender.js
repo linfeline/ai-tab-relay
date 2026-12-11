@@ -1,13 +1,14 @@
 /* 双平台发送端：划词、原生复制、胶囊界面与可选截图。 */
 (() => {
   "use strict";
-  const {VERSION, LIMITS, responseCopyButton, log} = globalThis.__relayCommon;
+  const {VERSION, LIMITS, copyButton, responseCopyButton, sensitiveTarget, copyShortcut, selectedText, log} = globalThis.__relayCommon;
   const audit = (level,event,data) => log("sender",level,event,data);
   if (globalThis.__edgeGroupRelaySender) return;
   globalThis.__edgeGroupRelaySender = true;
   const targetName = location.hostname === "chatgpt.com" ? "Gemini" : "GPT";
   const label = "发给同组 " + targetName;
   let capsule = null, busy = false, toastTimer, copyPending = null;
+  let lastPointer = {x:16,y:16};
   const copyEvent = "edge-group-relay:native-copy";
 
   function hide() { capsule?.remove(); capsule = null; }
@@ -33,43 +34,76 @@
     if (!capsule || !e.composedPath().includes(capsule)) {
       hide();
       copyPending = null;
+      if (e.isTrusted) lastPointer = {x:e.clientX,y:e.clientY};
     }
   }, true);
   document.addEventListener("scroll", hide, true);
   window.addEventListener("resize", hide);
-  document.addEventListener("keydown", e => { if (e.key === "Escape") hide(); });
-  document.addEventListener("mouseup", e => {
-    if (e.button !== 0 || busy || (capsule && e.composedPath().includes(capsule))) return;
-    hide();
+  document.addEventListener("keydown", e => {
+    if (!e.isTrusted) return;
+    if (e.key === "Escape") { hide(); copyPending = null; return; }
+    if (copyShortcut(e) && !sensitiveTarget(e) && !busy) {
+      hide();
+      armCopy(selectionRect(),null,LIMITS.copyWindow);
+    } else copyPending = null;
+  }, true);
+  function selectionRect() {
     const selection = window.getSelection();
-    const text = selection?.toString();
-    if (!text?.trim() || !selection.rangeCount || selection.isCollapsed) return;
-    const rect = selection.getRangeAt(0).getBoundingClientRect();
-    if (!rect.width && !rect.height) return;
-    showCapsule(text, rect, false);
+    const rect = selection?.rangeCount && !selection.isCollapsed && selection.getRangeAt(0).getBoundingClientRect();
+    if (rect && (rect.width || rect.height)) return rect;
+    const focused = document.activeElement;
+    if (focused?.matches?.("input, textarea, [contenteditable=true]")) return focused.getBoundingClientRect();
+    return {left:lastPointer.x,bottom:lastPointer.y,width:0,height:0};
+  }
+  function armCopy(rect, root, ttl) {
+    const pending = {rect,root,expires:Date.now()+ttl,url:location.href};
+    copyPending = pending;
+    setTimeout(()=>{if(copyPending===pending) copyPending=null;},ttl);
+    return pending;
+  }
+  document.addEventListener("mouseup", e => {
+    if (!e.isTrusted || e.button !== 0 || busy || sensitiveTarget(e) ||
+        (capsule && e.composedPath().includes(capsule))) return;
+    hide();
+    const text = selectedText();
+    if (!text?.trim()) return;
+    showCapsule(text,selectionRect(),false);
   });
   window.addEventListener("click", e => {
-    if (!e.isTrusted || busy) return;
-    const b = responseCopyButton(e);
-    if (!b) return;
-    hide();
-    const rect = b.getBoundingClientRect();
-    copyPending = {rect, time: Date.now(), root: answerRoot(b)};
-    const pending = copyPending;
-    setTimeout(() => {
-      if (copyPending === pending) copyPending = null;
-    }, LIMITS.copyWindow);
+    if (!e.isTrusted || busy || sensitiveTarget(e) || (capsule && e.composedPath().includes(capsule))) return;
+    const b = copyButton(e);
+    const answer = responseCopyButton(e);
+    if (b) hide();
+    // Unknown copy controls can still call the native clipboard API.
+    const rect = b?.getBoundingClientRect() || {left:e.clientX,bottom:e.clientY};
+    armCopy(rect,answer ? answerRoot(answer) : null,b ? LIMITS.copyWindow : 1000);
   }, true);
-  window.addEventListener(copyEvent, e => {
-    const pending = copyPending;
-    if (!pending || busy || Date.now()-pending.time > LIMITS.copyWindow ||
-        typeof e.detail?.text !== "string" || !e.detail.text.trim()) return;
-    copyPending = null;
-    const text = cleanMarkdown(e.detail.text, pending.root?.innerText || "");
+  function acceptCopy(pending,text) {
+    if (!pending || busy || Date.now()>pending.expires || pending.url!==location.href ||
+        typeof text!=="string" || !text.trim()) return;
+    if (copyPending===pending) copyPending=null;
+    // 代码、消息、链接及普通复制原样转发；仅整条回答保留原有 Markdown 清理。
+    const needsCleaning = /[&\\]/.test(text);
+    const value = pending.root && needsCleaning ? cleanMarkdown(text,pending.root.innerText || "") : text;
     const visuals = visualNodes(pending.root);
-    audit("info","native_copy",{chars:text.length,images:visuals.length});
-    showCapsule(text, pending.rect, true, visuals);
-  });
+    audit("info","native_copy",{chars:value.length,images:visuals.length});
+    showCapsule(value,pending.rect,true,visuals);
+  }
+  window.addEventListener(copyEvent, e => acceptCopy(copyPending,e.detail?.text));
+  document.addEventListener("copy", e => {
+    if (!e.isTrusted || busy || sensitiveTarget(e)) return;
+    const pending = copyPending || armCopy(selectionRect(),null,LIMITS.copyWindow);
+    hide();
+    const selection = selectedText();
+    // 等待 MAIN world 对实际复制文本的捕获；未取消的浏览器默认复制才用选区回退。
+    setTimeout(()=>{
+      if(copyPending!==pending) return;
+      let text = "";
+      try { text = e.clipboardData?.getData("text/plain") || ""; } catch {}
+      if (!text && !e.defaultPrevented) text=selection;
+      acceptCopy(pending,text);
+    },16);
+  },true);
   function answerRoot(button) {
     if (location.hostname === "chatgpt.com") {
       const root = button.closest('[data-talvt-turn-state], [data-testid^="conversation-turn-"]');
@@ -202,7 +236,7 @@
     capsule = document.createElement("div");
     capsule.id = "edge-group-relay-capsule";
     Object.assign(capsule.style, {position:"fixed",zIndex:"2147483647",left:"0px",top:"0px"});
-    const shadow = capsule.attachShadow({mode:"open"});
+    const shadow = capsule.attachShadow({mode:"closed"});
     const button = document.createElement("button");
     button.type = "button";
     button.setAttribute("aria-label",label);
@@ -220,6 +254,7 @@
       ev.preventDefault(); ev.stopPropagation();
       if (!ev.isTrusted) return;
       hide();
+      copyPending=null;
       if (busy) return;
       busy = true;
       try {
