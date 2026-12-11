@@ -1,0 +1,15 @@
+# 本地运行产物、备份、凭据和开发工具缓存
+node_modules/
+dist/
+*.zip
+*.log
+*.bak
+*.tmp
+.env
+.env.*
+*.pem
+*.key
+.DS_Store
+Thumbs.db
+.idea/
+.vscode/
