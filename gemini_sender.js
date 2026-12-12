@@ -1,7 +1,7 @@
 /* 双平台发送端：划词、原生复制、胶囊界面与可选截图。 */
 (() => {
   "use strict";
-  const {VERSION, LIMITS, copyButton, responseCopyButton, sensitiveTarget, copyShortcut, selectedText, log} = globalThis.__relayCommon;
+  const {VERSION, LIMITS, copyButton, responseCopyButton, sensitiveTarget, copyShortcut, selectedText, log, RelayError, reportFailure} = globalThis.__relayCommon;
   const audit = (level,event,data) => log("sender",level,event,data);
   if (globalThis.__edgeGroupRelaySender) return;
   globalThis.__edgeGroupRelaySender = true;
@@ -155,10 +155,10 @@
     return candidates.filter(node => !candidates.some(other => other !== node && other.contains(node))).slice(0, LIMITS.images);
   }
   const sleep = ms => new Promise(resolve => setTimeout(resolve, ms));
-  async function captureVisuals(nodes) {
+  async function captureVisuals(nodes, sourceUrl) {
     const images = [];
     for (const node of nodes) {
-      if (!node.isConnected) throw new Error("回答组件已变化，请重新复制");
+      if (!node.isConnected) throw new RelayError("VISUAL_CHANGED","回答组件已变化，请重新复制","capture");
       node.scrollIntoView({block:"center", inline:"nearest", behavior:"instant"});
       await sleep(550);
       const r = node.getBoundingClientRect();
@@ -166,16 +166,19 @@
       const x = Math.max(0, r.left), y = Math.max(0, r.top);
       const width = Math.min(vw, r.right)-x, height = Math.min(vh, r.bottom)-y;
       if (visualViewport?.scale !== 1 || width < r.width-2 || height < r.height-2)
-        throw new Error("图形超过可见区域，请缩小页面后重新复制");
+        throw new RelayError("VISUAL_OUTSIDE_VIEW","图形超过可见区域，请缩小页面后重新复制","capture");
       // 检查九个采样点，阻止明显遮挡的截图；最终仍须人工预览确认。
       const points = [0.1,0.5,0.9];
       for (const fx of points) for (const fy of points) {
         const hit = document.elementFromPoint(x+width*fx,y+height*fy);
-        if (!hit || (hit !== node && !node.contains(hit))) throw new Error("图形被遮挡，请关闭浮窗后重试");
+        if (!hit || (hit !== node && !node.contains(hit))) throw new RelayError("VISUAL_OBSCURED","图形被遮挡，请关闭浮窗后重试","capture");
       }
-      const result = await chrome.runtime.sendMessage({type:"group-relay:capture",version:VERSION,
+      const result = await chrome.runtime.sendMessage({type:"group-relay:capture",version:VERSION,sourceUrl,
         region:{x,y,width,height,vw,vh}});
-      if (!result?.ok) throw new Error(result?.error || "截图失败");
+      if (!result?.ok) {
+        if (!result?.code) throw new Error("Invalid capture response");
+        throw new RelayError(result.code,result.error,result.stage);
+      }
       images.push(result.image);
     }
     return images;
@@ -258,15 +261,22 @@
       if (busy) return;
       busy = true;
       try {
-        if (location.href !== sourceUrl) throw new Error("来源页面已变化，请重新选择");
-        const images = withImages ? await captureVisuals(visuals) : [];
+        if (location.href !== sourceUrl) throw new RelayError("SOURCE_CHANGED","来源页面已变化，请重新选择","source_check");
+        const images = withImages ? await captureVisuals(visuals, sourceUrl) : [];
         if (images.length && !await confirmImages(images,sourceUrl)) return;
-        if (location.href !== sourceUrl || document.hidden) throw new Error("来源页面已变化，请重新选择");
+        if (location.href !== sourceUrl || document.hidden) throw new RelayError("SOURCE_CHANGED","来源页面已变化，请重新选择","source_check");
         audit("info","send_requested",{mode:fromCopy?"copy":"selection",chars:text.length,images:images.length});
-        const result = await chrome.runtime.sendMessage({type:"group-relay:send",version:VERSION,text,images});
-        if (!result?.ok) { audit("warn","send_rejected"); notify(result?.error || "发送失败"); }
+        const result = await chrome.runtime.sendMessage({type:"group-relay:send",version:VERSION,sourceUrl,text,images});
+        if (!result?.ok) {
+          if (!result?.code) throw new Error("Invalid relay response");
+          audit("info","send_rejected",{code:result.code,stage:result.stage});
+          notify(result.error + "（" + result.code + "）");
+        }
         else if (result.unconfirmed) notify("已触发发送，请在目标页面确认，勿重复发送");
-      } catch (error) { audit("warn","send_failed"); notify("发送失败：" + error.message); }
+      } catch (error) {
+        const result = reportFailure(audit,"send_failed",error,"send_request");
+        notify(result.error + "（" + result.code + "）");
+      }
       finally { busy = false; }
     }
     button.addEventListener("click", ev => send(ev, false));

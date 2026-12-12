@@ -77,6 +77,51 @@ try{
    });
    await transfer(source,target,p=>p.locator('#code').click(),code,side+' asynchronous button');
  }
+ // 复用已打开页面，移动到另一组后必须只发送给新组目标。
+ const gemB=await ctx.newPage();
+ await gemB.goto('https://gemini.google.com/app/relay-synthetic-b');
+ const groupB=await worker.evaluate(async()=>{
+   const tabs=await chrome.tabs.query({});
+   const b=tabs.find(t=>t.url==='https://gemini.google.com/app/relay-synthetic-b');
+   const g=tabs.find(t=>t.url==='https://chatgpt.com/c/relay-synthetic');
+   const group=await chrome.tabs.group({tabIds:[b.id]});
+   await chrome.tabs.group({groupId:group,tabIds:[g.id]});return group;
+ });
+ const oldCount=await gem.evaluate(()=>window.sent.length);
+ await transfer(gpt,gemB,p=>p.locator('#code').click(),code,'GPT A->B without reload');
+ assert.equal(await gem.evaluate(()=>window.sent.length),oldCount);
+ await worker.evaluate(async(groupId)=>{
+   const g=(await chrome.tabs.query({})).find(t=>t.url==='https://chatgpt.com/c/relay-synthetic');
+   await chrome.tabs.ungroup(g.id);
+   await chrome.tabs.group({groupId,tabIds:[g.id]});
+ },grouped);
+ const bCount=await gemB.evaluate(()=>window.sent.length);
+ await transfer(gpt,gem,p=>p.locator('#code').click(),code,'GPT B->ungrouped->A without reload');
+ assert.equal(await gemB.evaluate(()=>window.sent.length),bCount);
+ await gpt.evaluate(()=>history.pushState({},'', '/c/relay-synthetic-spa'));
+ await transfer(gpt,gem,p=>p.locator('#code').click(),code,'GPT SPA conversation switch');
+ // 正常业务拒绝必须提供错误码，且不得产生扩展 warning/error 日志。
+ const diagnostics=[];
+ gpt.on('console',msg=>{if(msg.text().startsWith('[AI Tab Relay]'))diagnostics.push({level:msg.type(),text:msg.text()});});
+ const beforeReject=await gem.evaluate(()=>window.sent.length);
+ await worker.evaluate(async()=>{
+   const g=(await chrome.tabs.query({})).find(t=>t.url==='https://chatgpt.com/c/relay-synthetic-spa');
+   await chrome.tabs.ungroup(g.id);
+ });
+ await gpt.bringToFront();await gpt.locator('#code').click();
+ const rejectedCapsule=gpt.locator('#edge-group-relay-capsule');
+ await rejectedCapsule.waitFor({state:'visible'});await gpt.waitForTimeout(120);
+ const rejectedBox=await rejectedCapsule.boundingBox();assert.ok(rejectedBox);
+ await gpt.mouse.click(rejectedBox.x+rejectedBox.width/2,rejectedBox.y+rejectedBox.height/2);
+ await gpt.waitForFunction(()=>document.getElementById('edge-group-relay-notice')?.textContent.includes('UNGROUPED'));
+ assert.equal(await gem.evaluate(()=>window.sent.length),beforeReject);
+ assert.ok(diagnostics.some(d=>d.level==='info'&&d.text.includes('"code":"UNGROUPED"')));
+ assert.ok(diagnostics.every(d=>!['warning','error'].includes(d.level)));
+ console.log('PASS: ungrouped rejection with readable info-level diagnostic');
+ await worker.evaluate(async(groupId)=>{
+   const g=(await chrome.tabs.query({})).find(t=>t.url==='https://chatgpt.com/c/relay-synthetic-spa');
+   await chrome.tabs.group({groupId,tabIds:[g.id]});
+ },grouped);
  await gpt.bringToFront();await gpt.locator('#pwd').click();await gpt.keyboard.press('Control+a');await gpt.keyboard.press('Control+c');await gpt.waitForTimeout(250);
  assert.equal(await gpt.locator('#edge-group-relay-capsule').count(),0);
  console.log('PASS: sensitive password field ignored');

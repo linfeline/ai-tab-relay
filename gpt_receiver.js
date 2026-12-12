@@ -1,7 +1,7 @@
 /* 双平台接收端：编辑器写入、完整内容校验、附件验证和单次提交。 */
 (() => {
   "use strict";
-  const {VERSION, validImages, log} = globalThis.__relayCommon;
+  const {VERSION, validImages, log, RelayError, reportFailure} = globalThis.__relayCommon;
   const audit = (level,event,data) => log("receiver",level,event,data);
   if (globalThis.__edgeGroupRelayReceiver) return;
   globalThis.__edgeGroupRelayReceiver = true;
@@ -131,7 +131,7 @@
     // 只有完全未写入时才等待短暂恢复并尝试回退；部分写入不能重试。
     if (!await waitFor(written, 120, 25)) {
       el = editor();
-      if (!el) throw new Error("输入框已变化，未自动发送");
+      if (!el) throw new RelayError("EDITOR_CHANGED","输入框已变化，未自动发送");
       if (gemini) {
         selectEditorContents(el);
         const data = new DataTransfer();
@@ -144,7 +144,7 @@
       }
       guard();
       el = editor();
-      if (!el) throw new Error("输入框已变化，未自动发送");
+      if (!el) throw new RelayError("EDITOR_CHANGED","输入框已变化，未自动发送");
       if (!hasText(el)) {
         const lines = text.split(/\r\n?|\n/).map(line => {
           const p = document.createElement("p");
@@ -204,14 +204,14 @@
   async function attachImages(images) {
     if (!images.length) return [];
     const input = imageInput();
-    if (!input) throw new Error("未找到图片上传入口，未自动发送");
+    if (!input) throw new RelayError("ATTACHMENT_INPUT_MISSING","未找到图片上传入口，未自动发送");
     const stamp = Date.now();
     const files = await Promise.all(images.map(async (data,i) => {
       const blob = await (await fetch(data)).blob();
-      if (blob.type !== "image/png") throw new Error("截图格式无效");
+      if (blob.type !== "image/png") throw new RelayError("INVALID_IMAGES","截图格式无效");
       return new File([blob], "group-relay-"+stamp+"-"+(i+1)+".png", {type:"image/png"});
     }));
-    if (attachmentArea().length) throw new Error("目标已有附件，未自动覆盖");
+    if (attachmentArea().length) throw new RelayError("DRAFT_PRESENT","目标已有附件，未自动覆盖");
     const dt = new DataTransfer();
     files.forEach(file=>dt.items.add(file));
     input.files = dt.files;
@@ -220,20 +220,20 @@
     if (await waitFor(() => attachmentReady(names) && ![...document.querySelectorAll('[role="progressbar"], [aria-busy="true"]')]
           .some(el=>visible(el)&&el.closest('.attachment-preview-wrapper, .composer-attachment-surface')),18000,250))
       return names;
-    throw new Error("图片附件未确认，文本已保留，请检查附件后手动发送");
+    throw new RelayError("ATTACHMENT_UNCONFIRMED","图片附件未确认，文本已保留，请检查附件后手动发送");
   }
   async function submit(text, images = [], requestId, expectedUrl) {
-    if (busy) throw new Error("正在处理上一条文本");
+    if (busy) throw new RelayError("TARGET_BUSY","正在处理上一条文本","editor_check");
     busy = true;
     const started = Date.now();
     const targetUrl = expectedUrl ?? location.href;
     const checkUrl = () => {
-      if (location.href !== targetUrl) throw new Error("目标页面已变化，未自动发送");
+      if (location.href !== targetUrl) throw new RelayError("TARGET_CHANGED","目标页面已变化，未自动发送");
     };
     const guard = () => {
       checkUrl();
       if (document.hidden)
-        throw new Error("目标页面已变化或不再可见，未自动发送");
+        throw new RelayError("TARGET_CHANGED","目标页面已变化或不再可见，未自动发送");
     };
     let stage = "editor_check";
     audit("info","receive_start",{id:requestId,site:siteName,chars:text.length,images:images.length});
@@ -241,16 +241,16 @@
       // 标签激活消息可能早于页面可见状态更新；仅允许首次就绪等待。
       const el = await waitFor(() => { checkUrl(); return !document.hidden && editor(); },4000);
       guard();
-      if (!el) throw new Error("未找到 " + siteName + " 输入框");
+      if (!el) throw new RelayError("EDITOR_MISSING","未找到 " + siteName + " 输入框");
       if (hasText(el) || attachmentArea().length)
-        throw new Error("目标已有草稿或附件，未覆盖或发送");
-      if (generating()) throw new Error(siteName + " 正在生成，请稍后再试");
+        throw new RelayError("DRAFT_PRESENT","目标已有草稿或附件，未覆盖或发送");
+      if (generating()) throw new RelayError("TARGET_GENERATING",siteName + " 正在生成，请稍后再试");
       stage = "inject";
       await injectTextToEditor(el, text, guard);
       stage = "verify_text";
       // 完整内容已匹配时立即通过；框架异步重排时才等待。
       if (!await waitFor(() => { guard(); return matchesText(editor(),text); },500,25))
-        throw new Error("输入内容校验失败，未自动发送");
+        throw new RelayError("TEXT_MISMATCH","输入内容校验失败，未自动发送");
       audit("info","text_verified",{id:requestId,chars:text.length,elapsed:Date.now()-started});
       stage = "attachments";
       const names = await attachImages(images);
@@ -261,10 +261,10 @@
         return matchesText(editor(),text) && sendButton();
       },4000,50);
       guard();
-      if (!matchesText(editor(), text)) throw new Error("输入内容校验失败，未自动发送");
-      if (!button || sendButton() !== button) throw new Error("发送按钮不可用，文本已保留");
-      if (names.length && !attachmentReady(names)) throw new Error("附件状态变化，未自动发送");
-      if (generating()) throw new Error(siteName + " 正在生成，未自动发送");
+      if (!matchesText(editor(), text)) throw new RelayError("TEXT_MISMATCH","输入内容校验失败，未自动发送");
+      if (!button || sendButton() !== button) throw new RelayError("SEND_BUTTON_UNAVAILABLE","发送按钮不可用，文本已保留");
+      if (names.length && !attachmentReady(names)) throw new RelayError("ATTACHMENT_CHANGED","附件状态变化，未自动发送");
+      if (generating()) throw new RelayError("TARGET_GENERATING",siteName + " 正在生成，未自动发送");
       const hadQuery = submitted(text);
       stage = "submit";
       button.click();
@@ -278,25 +278,27 @@
         audit("info","submit_confirmed",{id:requestId,elapsed:Date.now()-started});
         return {ok:true};
       }
-      audit("warn","submit_unconfirmed",{id:requestId,elapsed:Date.now()-started});
+      audit("info","submit_unconfirmed",{id:requestId,stage:"submit",code:"SUBMIT_UNCONFIRMED",elapsed:Date.now()-started});
       return {ok:true, unconfirmed:true};
     } catch(error) {
-      audit("warn","receive_rejected",{id:requestId,stage,elapsed:Date.now()-started});
-      throw error;
+      const result = reportFailure(audit,"receive_rejected",error,stage,{id:requestId,elapsed:Date.now()-started});
+      showError(result.error);
+      return result;
     } finally { busy = false; }
   }
   chrome.runtime.onMessage.addListener((message, sender, respond) => {
     if (sender.id !== chrome.runtime.id) return;
     if (message?.type === "group-relay:ping") { respond({ok:true,version:VERSION}); return; }
     if (message?.type !== "group-relay:receive" || typeof message.text !== "string" || !message.text.trim()) return;
-    if (message.version !== VERSION) { respond({ok:false,error:"扩展已更新，请刷新目标页面"}); return; }
+    if (message.version !== VERSION) { respond(reportFailure(audit,"receive_rejected",new RelayError("VERSION_MISMATCH","扩展已更新，请刷新目标页面"),"receive_check")); return; }
     const images = message.images ?? [];
     if (!validImages(images)) {
-      respond({ok:false,error:"无效截图附件"}); return;
+      respond(reportFailure(audit,"receive_rejected",new RelayError("INVALID_IMAGES","无效截图附件"),"receive_check")); return;
     }
     submit(message.text, images, message.id, message.targetUrl).then(respond, error => {
-      showError(error.message);
-      respond({ok:false,error:error.message});
+      const result = reportFailure(audit,"receive_rejected",error,"receive_check");
+      showError(result.error);
+      respond(result);
     });
     return true;
   });

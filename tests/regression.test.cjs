@@ -31,7 +31,21 @@ test("日志不记录正文、网址、截图数据",()=>{
   const c=context({console:{info:(...v)=>logs.push(v)}});
   c.__relayCommon.log("test","info","event",{id:"abc",chars:42,text:"secret",url:"secret",image:"secret"});
   assert.ok(!JSON.stringify(logs).includes("secret"));
-  assert.equal(logs[0][1].chars,42);
+  assert.equal(logs[0].length,1);
+  assert.equal(JSON.parse(logs[0][0].slice("[AI Tab Relay] ".length)).chars,42);
+});
+test("正常拒绝不产生警告，未知异常只记录脱敏诊断",()=>{
+  const logs=[];
+  const c=context({console:Object.fromEntries(["info","warn","error"].map(level=>[level,(line)=>logs.push({level,line})]))});
+  const {log,RelayError,reportFailure}=c.__relayCommon;
+  const audit=(level,event,data)=>log("test",level,event,data);
+  const rejected=reportFailure(audit,"relay_rejected",new RelayError("UNGROUPED","请先分组","source_check"),"route_lookup");
+  const unexpected=reportFailure(audit,"relay_rejected",new Error("private https://example.org/secret"),"deliver");
+  assert.equal(rejected.code,"UNGROUPED");assert.equal(rejected.stage,"source_check");
+  assert.equal(unexpected.code,"INTERNAL_ERROR");assert.equal(unexpected.stage,"deliver");
+  assert.deepEqual(logs.map(l=>l.level),["info","error"]);
+  for(const l of logs){const data=JSON.parse(l.line.slice("[AI Tab Relay] ".length));assert.equal(data.event,"relay_rejected");assert.ok(data.code);assert.ok(data.stage);}
+  assert.ok(!JSON.stringify([logs,unexpected]).includes("secret"));
 });
 test("附件格式及数量限制",()=>{
   const {validImages}=context().__relayCommon;
@@ -43,16 +57,18 @@ test("附件格式及数量限制",()=>{
   assert.ok(!validImages(["data:image/png;base64,"+"A".repeat(3_000_000)]));
 });
 for(const host of ["chatgpt.com","gemini.google.com"]){
-  for(const mode of ["normal","ungrouped","missing","ambiguous","old","route_changed","bad_sender","old_source","missing_receiver","source_changed","late_ambiguous"]){
+  for(const mode of ["normal","ungrouped","missing","ambiguous","old","route_changed","bad_sender","old_source","missing_receiver","source_changed","late_ambiguous","joined","regrouped","left","moved_window","spa","stale_selection","api_failure","receiver_rejection"]){
     test("路由 "+host+" "+mode,async()=>{
       const targetHost=host==="chatgpt.com"?"gemini.google.com":"chatgpt.com";
-      const group=mode==="ungrouped"?-1:7;
+      const group=["ungrouped","left"].includes(mode)?-1:7;
       const source={id:1,groupId:group,windowId:4,url:"https://"+host+"/",active:true};
       const target={id:2,groupId:group,windowId:4,url:"https://"+targetHost+"/",active:false};
+      if(mode==="moved_window"){source.windowId=9;target.windowId=9;}
+      if(mode==="spa")source.url+="new-conversation";
       let listener, sends=0, injected=0, ping=0, queried=0;
       const chrome={action:{onClicked:{addListener(){}}},runtime:{id:"test",onMessage:{addListener:f=>listener=f}},
-        tabs:{get:async id=>({...id===1?(mode==="source_changed"?{...source,groupId:8}:source):target}),query:async opts=>{
-          queried++; assert.equal(opts.groupId,group);assert.equal(opts.windowId,4);
+        tabs:{get:async id=>({...id===1?source:target}),query:async opts=>{
+          queried++; if(mode==="api_failure")throw Error("private URL https://example.org/secret"); assert.equal(opts.groupId,group);assert.equal(opts.windowId,source.windowId);
           assert.equal(opts.url,"https://"+targetHost+"/*");
           return mode==="missing"?[]:mode==="ambiguous"||(mode==="late_ambiguous"&&queried>1)?[target,{id:3}]:[target];
         },update:async()=>{source.active=false;target.active=true;},
@@ -61,19 +77,34 @@ for(const host of ["chatgpt.com","gemini.google.com"]){
             ping++;
             if(mode==="missing_receiver"&&ping===1)throw Error("missing");
             if(mode==="route_changed")target.groupId=8;
+            if(mode==="source_changed")source.groupId=8;
             return {ok:true,version:mode==="old"?"1.3.1":manifest.version};
           }
+          if(mode==="receiver_rejection")return {ok:false,error:"目标已有草稿",code:"DRAFT_PRESENT",stage:"editor_check"};
           sends++;assert.equal(m.version,manifest.version);assert.equal(m.text,"完整测试文本");assert.equal(m.targetUrl,target.url);return{ok:true};
         }},scripting:{executeScript:async()=>{injected++;}}};
-      const ctx=context({chrome,crypto:{randomUUID},importScripts(){}});
+      const logs=[];
+      const ctx=context({chrome,crypto:{randomUUID},importScripts(){},console:Object.fromEntries(["info","warn","error"].map(level=>[level,line=>logs.push({level,line})]))});
       vm.runInContext(read("background.js"),ctx);
-      const msg={type:"group-relay:send",version:mode==="old_source"?"1.3.1":manifest.version,text:"完整测试文本"};
+      const msg={type:"group-relay:send",version:mode==="old_source"?"1.3.1":manifest.version,text:"完整测试文本",sourceUrl:mode==="stale_selection"?source.url+"old":source.url};
       const sender={id:mode==="bad_sender"?"other":"test",tab:{...source},frameId:0,url:source.url};
+      if(mode==="joined")sender.tab.groupId=-1;
+      if(mode==="regrouped")sender.tab.groupId=6;
+      if(mode==="left")sender.tab.groupId=7;
+      if(mode==="moved_window")sender.tab.windowId=4;
+      if(mode==="spa"){sender.url="https://"+host+"/";sender.tab.url=sender.url;}
       if(mode==="bad_sender"){assert.equal(listener(msg,sender,()=>assert.fail("不应响应")),undefined);assert.equal(queried,0);return;}
       const r=await new Promise(resolve=>listener(msg,sender,resolve));
-      const pass=["normal","missing_receiver"].includes(mode);
+      const pass=["normal","missing_receiver","joined","regrouped","moved_window","spa"].includes(mode);
       assert.equal(r.ok,pass,JSON.stringify(r));assert.equal(sends,pass?1:0);
       assert.equal(injected,mode==="missing_receiver"?1:0);
+      if(!pass){
+        const codes={ungrouped:"UNGROUPED",left:"UNGROUPED",missing:"TARGET_MISSING",ambiguous:"TARGET_AMBIGUOUS",old:"VERSION_MISMATCH",old_source:"VERSION_MISMATCH",route_changed:"ROUTE_CHANGED",source_changed:"ROUTE_CHANGED",late_ambiguous:"TARGET_AMBIGUOUS",stale_selection:"SOURCE_CHANGED",api_failure:"INTERNAL_ERROR",receiver_rejection:"DRAFT_PRESENT"};
+        assert.equal(r.code,codes[mode]);assert.ok(r.stage);
+        assert.ok(logs.some(l=>l.line.includes('"code":"'+r.code+'"')));
+        assert.deepEqual(logs.filter(l=>l.level!=="info").map(l=>l.level),mode==="api_failure"?["error"]:[]);
+        assert.ok(!JSON.stringify([logs,r]).includes("secret"));
+      }
     });
   }
 }
@@ -114,6 +145,7 @@ for(const host of ["chatgpt.com","gemini.google.com"]){
       const r=await new Promise(resolve=>listener({type:"group-relay:receive",version:mode==="old"?"1.3.1":manifest.version,text:raw},{id:"test"},resolve));
       const pass=["native","rendered","fallback","paste","delayed_text","delayed_button"].includes(mode);
       assert.equal(r.ok,pass,JSON.stringify(r));assert.equal(clicks,pass?1:0);
+      if(!pass){assert.ok(r.code);assert.ok(r.stage);assert.notEqual(r.code,"INTERNAL_ERROR");}
       if(mode==="native"||mode==="rendered")assert.ok(clickedAt<30,"normal path must not have fixed 100ms+ waits");
       if(mode==="delayed_text"){assert.ok(clickedAt>=75);assert.equal(fallbackWrites,0);}
       if(mode==="delayed_button")assert.ok(clickedAt>=125);
@@ -159,7 +191,7 @@ test("截图无授权或旧版本时拒绝，且不调用截图 API",async()=>{
   const sender={id:"test",frameId:0,url:"https://chatgpt.com/c/synthetic",tab:{id:1,windowId:2,groupId:3,url:"https://chatgpt.com/c/synthetic"}};
   const region={x:0,y:0,width:100,height:100,vw:500,vh:500};
   for(const version of [manifest.version,"0.1.0"]){
-    const r=await new Promise(resolve=>listener({type:"group-relay:capture",version,region},sender,resolve));
+    const r=await new Promise(resolve=>listener({type:"group-relay:capture",version,sourceUrl:sender.url,region},sender,resolve));
     assert.equal(r.ok,false);
   }
   assert.equal(shots,0);
@@ -175,7 +207,7 @@ test("截图过程中切换标签页时丢弃图像",async()=>{
   const ctx=context({chrome,crypto:{randomUUID},importScripts(){}});
   vm.runInContext(read("background.js"),ctx);
   await grant(source);
-  const r=await new Promise(resolve=>listener({type:"group-relay:capture",version:manifest.version,
+  const r=await new Promise(resolve=>listener({type:"group-relay:capture",version:manifest.version,sourceUrl:source.url,
     region:{x:0,y:0,width:100,height:100,vw:500,vh:500}},
     {id:"test",frameId:0,url:source.url,tab:source},resolve));
   assert.equal(shots,1);assert.equal(r.ok,false);assert.ok(!r.image);

@@ -2,7 +2,7 @@
 (() => {
   "use strict";
   if (globalThis.__relayCommon) return;
-  const VERSION = "0.2.1";
+  const VERSION = "0.2.3";
   const SITES = Object.freeze({
     "gemini.google.com": Object.freeze({name: "Gemini", target: "chatgpt.com", targetName: "GPT"}),
     "chatgpt.com": Object.freeze({name: "GPT", target: "gemini.google.com", targetName: "Gemini"})
@@ -17,6 +17,25 @@
       return u.protocol === "https:" && Object.hasOwn(SITES,u.hostname) ? SITES[u.hostname] : null;
     } catch { return null; }
   }
+  class RelayError extends Error {
+    constructor(code, message, stage) {
+      super(message);
+      this.code = code;
+      this.stage = stage;
+    }
+  }
+  // 业务拒绝保留固定提示；未知异常不记录原始异常内容（可能包含网址或正文）。
+  function failure(error, stage) {
+    return error instanceof RelayError
+      ? {ok:false,error:error.message,code:error.code,stage:error.stage || stage}
+      : {ok:false,error:"扩展内部异常，请查看诊断日志",code:"INTERNAL_ERROR",stage};
+  }
+  function reportFailure(audit, event, error, stage, data = {}) {
+    const result = failure(error, stage);
+    audit(result.code === "INTERNAL_ERROR" ? "error" : "info",event,
+      {...data,code:result.code,stage:result.stage});
+    return result;
+  }
   // 日志仅允许状态、长度、数量、版本和随机请求标识；不输出正文、网址、附件或异常对象。
   function log(scope, level, event, data = {}) {
     const safe = {version: VERSION, scope, event};
@@ -27,7 +46,7 @@
       if (Number.isSafeInteger(data[key]) && data[key] >= 0) safe[key] = data[key];
     }
     const fn = level === "warn" ? "warn" : level === "error" ? "error" : "info";
-    console[fn]("[AI Tab Relay]", safe);
+    console[fn]("[AI Tab Relay] " + JSON.stringify(safe));
   }
   // 所有原生复制控件（回答、代码块、消息、链接等）共享识别逻辑。
   function copyButton(event) {
@@ -71,7 +90,7 @@
     return window.getSelection()?.toString() || "";
   }
   Object.defineProperty(globalThis,"__relayCommon",{
-    value:Object.freeze({VERSION,SITES,LIMITS,validImages,siteForUrl,log,copyButton,responseCopyButton,sensitiveTarget,copyShortcut,selectedText}),
+    value:Object.freeze({VERSION,SITES,LIMITS,validImages,siteForUrl,log,RelayError,reportFailure,copyButton,responseCopyButton,sensitiveTarget,copyShortcut,selectedText}),
     configurable:false,writable:false
   });
 })();
